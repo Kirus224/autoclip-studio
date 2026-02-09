@@ -1,0 +1,870 @@
+import Fastify from 'fastify';
+import cors from '@fastify/cors';
+// Local dev API stub (no auth). Keep this file ASCII-only.
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createHash, randomUUID } from 'node:crypto';
+
+const PORT = Number(process.env.PORT || 8080);
+const HOST = process.env.HOST || '0.0.0.0';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const DB_FILE = process.env.DB_FILE || path.join(__dirname, 'data', 'db.json');
+await mkdir(path.dirname(DB_FILE), { recursive: true });
+
+const JOB_TICK_MS = Number(process.env.JOB_TICK_MS || 1000);
+const JOB_SIM_MS = Number(process.env.JOB_SIM_MS || 650);
+
+const app = Fastify({ logger: true });
+
+await app.register(cors, { origin: true });
+
+const apiError = (code, message, details) => ({ code, message, details });
+const nowIso = () => new Date().toISOString();
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const clamp01 = (v) => Math.max(0, Math.min(1, v));
+
+const hash01 = (seed) => {
+  const h = createHash('sha256').update(String(seed)).digest();
+  const n = h.readUInt32BE(0);
+  return n / 0xffffffff;
+};
+
+const rid = (prefix) => {
+  try {
+    return `${prefix}_${randomUUID()}`;
+  } catch {
+    return `${prefix}_${Math.random().toString(16).slice(2)}_${Date.now()}`;
+  }
+};
+
+const parseBool = (v) => {
+  if (v === true || v === false) return v;
+  if (typeof v !== 'string') return undefined;
+  if (v.toLowerCase() === 'true') return true;
+  if (v.toLowerCase() === 'false') return false;
+  return undefined;
+};
+
+const parseIntSafe = (v, fallback) => {
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.max(1, Math.floor(n)) : fallback;
+};
+
+const parseSort = (sort) => {
+  if (!sort || typeof sort !== 'string') return null;
+  const [key, dir] = sort.split(':');
+  if (!key) return null;
+  return { key, dir: dir === 'asc' ? 'asc' : 'desc' };
+};
+
+const applySort = (items, sort) => {
+  const s = parseSort(sort);
+  if (!s) return items;
+  const sign = s.dir === 'asc' ? 1 : -1;
+  return [...items].sort((a, b) => {
+    const av = a?.[s.key];
+    const bv = b?.[s.key];
+    if (av === bv) return 0;
+    if (av == null) return 1;
+    if (bv == null) return -1;
+    if (typeof av === 'number' && typeof bv === 'number') return (av - bv) * sign;
+    return String(av).localeCompare(String(bv)) * sign;
+  });
+};
+
+const paginate = (items, page, page_size) => {
+  const total = items.length;
+  const start = (page - 1) * page_size;
+  const data = items.slice(start, start + page_size);
+  return { data, pagination: { page, page_size, total } };
+};
+
+// Local DB (persisted JSON). This is NOT a "demo mode": the UI always hits the API.
+const db = {
+  sources: new Map(),
+  ingests: new Map(),
+  clips: new Map(),
+  jobs: new Map(),
+  accounts: new Map(),
+  posts: new Map(),
+  clip_metrics: new Map(), // key: `${clip_id}_${platform}`
+};
+
+const loadDb = async () => {
+  try {
+    const raw = await readFile(DB_FILE, 'utf8');
+    const parsed = JSON.parse(raw);
+
+    const loadMap = (map, items, keyFn) => {
+      map.clear();
+      if (!Array.isArray(items)) return;
+      for (const it of items) {
+        const k = keyFn(it);
+        if (typeof k === 'string' && k) map.set(k, it);
+      }
+    };
+
+    loadMap(db.sources, parsed.sources, (s) => s?.id);
+    loadMap(db.ingests, parsed.ingests, (i) => i?.id);
+    loadMap(db.clips, parsed.clips, (c) => c?.id);
+    loadMap(db.jobs, parsed.jobs, (j) => j?.id);
+    loadMap(db.accounts, parsed.accounts, (a) => a?.id);
+    loadMap(db.posts, parsed.posts, (p) => p?.id);
+    loadMap(db.clip_metrics, parsed.clip_metrics, (m) => (m?.clip_id && m?.platform ? `${m.clip_id}_${m.platform}` : ''));
+  } catch {
+    // first run: db file does not exist yet
+  }
+};
+
+let persistChain = Promise.resolve();
+const persistDb = () => {
+  const snapshot = {
+    meta: { version: 1, updated_at: nowIso() },
+    sources: Array.from(db.sources.values()),
+    ingests: Array.from(db.ingests.values()),
+    clips: Array.from(db.clips.values()),
+    jobs: Array.from(db.jobs.values()),
+    accounts: Array.from(db.accounts.values()),
+    posts: Array.from(db.posts.values()),
+    clip_metrics: Array.from(db.clip_metrics.values()),
+  };
+
+  persistChain = persistChain
+    .then(() => writeFile(DB_FILE, JSON.stringify(snapshot, null, 2), 'utf8'))
+    .catch((err) => {
+      app.log.error({ err }, 'persistDb failed');
+    });
+
+  return persistChain;
+};
+
+await loadDb();
+
+const addJobLog = (job, level, message, meta) => {
+  job.logs = Array.isArray(job.logs) ? job.logs : [];
+  job.logs.push({ ts: nowIso(), level, message, meta: meta || undefined });
+};
+
+const addIngestLog = (ingest, level, message, meta) => {
+  ingest.logs = Array.isArray(ingest.logs) ? ingest.logs : [];
+  ingest.logs.push({ ts: nowIso(), level, message, meta: meta || undefined });
+};
+
+// Public
+app.get('/health', async () => ({ ok: true }));
+
+// Trending – uses Google Trends public RSS (no API key needed)
+const TRENDING_CACHE = { data: null, ts: 0 };
+const TRENDING_TTL_MS = 10 * 60 * 1000; // 10 min cache
+
+const fetchTrending = async (geo = 'BR') => {
+  const now = Date.now();
+  if (TRENDING_CACHE.data && now - TRENDING_CACHE.ts < TRENDING_TTL_MS) {
+    return TRENDING_CACHE.data;
+  }
+
+  const url = `https://trends.google.com/trending/rss?geo=${encodeURIComponent(geo)}`;
+  let items = [];
+
+  try {
+    const res = await fetch(url, {
+      headers: { 'User-Agent': 'AutoClipStudio/1.0' },
+      signal: AbortSignal.timeout(8000),
+    });
+    const xml = await res.text();
+
+    // Simple XML parse: extract each <item>...</item>
+    const itemRegex = /<item>([\s\S]*?)<\/item>/g;
+    let match;
+    let rank = 0;
+    while ((match = itemRegex.exec(xml)) !== null) {
+      rank++;
+      const block = match[1];
+      const tag = (t) => {
+        const m = block.match(new RegExp(`<${t}[^>]*>([\\s\\S]*?)<\\/${t}>`));
+        return m ? m[1].replace(/<!\[CDATA\[|\]\]>/g, '').trim() : '';
+      };
+      const traffic = tag('ht:approx_traffic') || tag('approx_traffic');
+      const title = tag('title');
+      const link = tag('link');
+      const pubDate = tag('pubDate');
+      const description = tag('description');
+      const newsUrl = tag('ht:news_item_url') || tag('news_item_url');
+      const newsTitle = tag('ht:news_item_title') || tag('news_item_title');
+
+      if (title) {
+        items.push({
+          rank,
+          title,
+          traffic: traffic || null,
+          description: description || null,
+          link: link || null,
+          pub_date: pubDate || null,
+          news_title: newsTitle || null,
+          news_url: newsUrl || null,
+        });
+      }
+    }
+  } catch (err) {
+    app.log.warn({ err: err.message }, 'Failed to fetch Google Trends RSS');
+    // Return stale cache if available
+    if (TRENDING_CACHE.data) return TRENDING_CACHE.data;
+  }
+
+  // Sort by traffic volume (e.g. "500,000+" -> number)
+  items.sort((a, b) => {
+    const parse = (t) => parseInt(String(t || '0').replace(/[^0-9]/g, ''), 10) || 0;
+    return parse(b.traffic) - parse(a.traffic);
+  });
+
+  const result = { geo, updated_at: nowIso(), items };
+  TRENDING_CACHE.data = result;
+  TRENDING_CACHE.ts = Date.now();
+  return result;
+};
+
+app.get('/trending', async (request) => {
+  const geo = (request.query.geo || 'BR').toString().toUpperCase();
+  return fetchTrending(geo);
+});
+
+// Sources
+app.get('/sources', async (request) => {
+  const q = (request.query.q || '').toString();
+  const platform = request.query.platform ? request.query.platform.toString() : undefined;
+  const active = parseBool(request.query.active);
+  const page = parseIntSafe(request.query.page, 1);
+  const page_size = Math.min(200, parseIntSafe(request.query.page_size, 25));
+  const sort = request.query.sort ? request.query.sort.toString() : undefined;
+
+  let items = Array.from(db.sources.values());
+  if (typeof active === 'boolean') items = items.filter((s) => s.active === active);
+  if (platform) items = items.filter((s) => s.platform === platform);
+  if (q) {
+    const qq = q.toLowerCase();
+    items = items.filter((s) => (s.name || '').toLowerCase().includes(qq) || (s.source_id || '').toLowerCase().includes(qq) || (s.notes || '').toLowerCase().includes(qq));
+  }
+  items = applySort(items, sort);
+  return paginate(items, page, page_size);
+});
+
+app.post('/sources', async (request, reply) => {
+  const body = request.body || {};
+  const name = body.name;
+  const platform = body.platform;
+  const source_id = body.source_id;
+
+  if (typeof name !== 'string' || typeof platform !== 'string' || typeof source_id !== 'string') {
+    return reply.code(400).send(apiError('BAD_REQUEST', 'name, platform e source_id sao obrigatorios'));
+  }
+
+  const now = nowIso();
+  const item = {
+    id: rid('src'),
+    name,
+    platform,
+    source_id,
+    language: typeof body.language === 'string' ? body.language : 'pt-BR',
+    active: typeof body.active === 'boolean' ? body.active : true,
+    tags: Array.isArray(body.tags) ? body.tags.filter((t) => typeof t === 'string') : [],
+    notes: typeof body.notes === 'string' ? body.notes : '',
+    created_at: now,
+    updated_at: now,
+  };
+
+  db.sources.set(item.id, item);
+  await persistDb();
+  reply.code(201);
+  return item;
+});
+
+app.get('/sources/:sourceId', async (request, reply) => {
+  const item = db.sources.get(request.params.sourceId);
+  if (!item) return reply.code(404).send(apiError('NOT_FOUND', 'Source nao encontrada'));
+  return item;
+});
+
+app.put('/sources/:sourceId', async (request, reply) => {
+  const id = request.params.sourceId;
+  const prev = db.sources.get(id);
+  if (!prev) return reply.code(404).send(apiError('NOT_FOUND', 'Source nao encontrada'));
+
+  const body = request.body || {};
+  const name = body.name;
+  const platform = body.platform;
+  const source_id = body.source_id;
+  if (typeof name !== 'string' || typeof platform !== 'string' || typeof source_id !== 'string') {
+    return reply.code(400).send(apiError('BAD_REQUEST', 'name, platform e source_id sao obrigatorios'));
+  }
+
+  const next = {
+    ...prev,
+    name,
+    platform,
+    source_id,
+    language: typeof body.language === 'string' ? body.language : prev.language,
+    active: typeof body.active === 'boolean' ? body.active : prev.active,
+    tags: Array.isArray(body.tags) ? body.tags.filter((t) => typeof t === 'string') : prev.tags,
+    notes: typeof body.notes === 'string' ? body.notes : prev.notes,
+    updated_at: nowIso(),
+  };
+
+  db.sources.set(id, next);
+  await persistDb();
+  return next;
+});
+
+app.delete('/sources/:sourceId', async (request, reply) => {
+  const id = request.params.sourceId;
+  if (!db.sources.has(id)) return reply.code(404).send(apiError('NOT_FOUND', 'Source nao encontrada'));
+  db.sources.delete(id);
+  await persistDb();
+  reply.code(204);
+  return reply.send();
+});
+
+// Ingests
+app.get('/ingests', async (request) => {
+  const page = parseIntSafe(request.query.page, 1);
+  const page_size = Math.min(200, parseIntSafe(request.query.page_size, 25));
+  const sort = request.query.sort ? request.query.sort.toString() : undefined;
+  const source_id = request.query.source_id ? request.query.source_id.toString() : undefined;
+  const status = request.query.status ? request.query.status.toString() : undefined;
+
+  let items = Array.from(db.ingests.values());
+  if (source_id) items = items.filter((i) => i.source_id === source_id);
+  if (status) items = items.filter((i) => i.status === status);
+  items = applySort(items, sort);
+  return paginate(items, page, page_size);
+});
+
+app.post('/ingests', async (request, reply) => {
+  const body = request.body || {};
+  if (typeof body.source_id !== 'string' || typeof body.raw_video_url !== 'string') {
+    return reply.code(400).send(apiError('BAD_REQUEST', 'source_id e raw_video_url sao obrigatorios'));
+  }
+  if (!db.sources.has(body.source_id)) return reply.code(400).send(apiError('BAD_REQUEST', 'source_id invalido'));
+
+  const item = {
+    id: rid('ing'),
+    source_id: body.source_id,
+    status: 'queued',
+    started_at: typeof body.started_at === 'string' ? body.started_at : undefined,
+    ended_at: typeof body.ended_at === 'string' ? body.ended_at : undefined,
+    duration_sec: undefined,
+    raw_video_url: body.raw_video_url,
+    logs: [{ ts: nowIso(), level: 'info', message: 'Ingest registered' }],
+    created_at: nowIso(),
+  };
+  db.ingests.set(item.id, item);
+  await persistDb();
+  reply.code(201);
+  return item;
+});
+
+app.get('/ingests/:ingestId', async (request, reply) => {
+  const item = db.ingests.get(request.params.ingestId);
+  if (!item) return reply.code(404).send(apiError('NOT_FOUND', 'Ingest nao encontrado'));
+  return item;
+});
+
+// Clips
+app.get('/clips', async (request) => {
+  const page = parseIntSafe(request.query.page, 1);
+  const page_size = Math.min(200, parseIntSafe(request.query.page_size, 25));
+  const sort = request.query.sort ? request.query.sort.toString() : undefined;
+
+  const source_id = request.query.source_id ? request.query.source_id.toString() : undefined;
+  const ingest_id = request.query.ingest_id ? request.query.ingest_id.toString() : undefined;
+  const status = request.query.status ? request.query.status.toString() : undefined;
+  const min_score = request.query.min_score ? Number(request.query.min_score) : undefined;
+  const max_score = request.query.max_score ? Number(request.query.max_score) : undefined;
+  const min_duration_sec = request.query.min_duration_sec ? Number(request.query.min_duration_sec) : undefined;
+  const max_duration_sec = request.query.max_duration_sec ? Number(request.query.max_duration_sec) : undefined;
+  const q = request.query.q ? request.query.q.toString() : '';
+
+  let items = Array.from(db.clips.values());
+  if (source_id) items = items.filter((c) => c.source_id === source_id);
+  if (ingest_id) items = items.filter((c) => c.ingest_id === ingest_id);
+  if (status) items = items.filter((c) => c.status === status);
+  if (Number.isFinite(min_score)) items = items.filter((c) => c.score >= min_score);
+  if (Number.isFinite(max_score)) items = items.filter((c) => c.score <= max_score);
+  if (Number.isFinite(min_duration_sec)) items = items.filter((c) => (c.duration_sec || 0) >= min_duration_sec);
+  if (Number.isFinite(max_duration_sec)) items = items.filter((c) => (c.duration_sec || 0) <= max_duration_sec);
+  if (q) {
+    const qq = q.toLowerCase();
+    items = items.filter((c) => (c.title || '').toLowerCase().includes(qq) || (c.title_suggested || '').toLowerCase().includes(qq) || (c.transcript || '').toLowerCase().includes(qq));
+  }
+
+  items = applySort(items, sort);
+  return paginate(items, page, page_size);
+});
+
+app.get('/clips/:clipId', async (request, reply) => {
+  const item = db.clips.get(request.params.clipId);
+  if (!item) return reply.code(404).send(apiError('NOT_FOUND', 'Clip nao encontrado'));
+  return item;
+});
+
+app.patch('/clips/:clipId', async (request, reply) => {
+  const id = request.params.clipId;
+  const prev = db.clips.get(id);
+  if (!prev) return reply.code(404).send(apiError('NOT_FOUND', 'Clip nao encontrado'));
+
+  const body = request.body || {};
+  const next = {
+    ...prev,
+    status: typeof body.status === 'string' ? body.status : prev.status,
+    title: typeof body.title === 'string' ? body.title : prev.title,
+    description: typeof body.description === 'string' ? body.description : prev.description,
+    hashtags: Array.isArray(body.hashtags) ? body.hashtags.filter((t) => typeof t === 'string') : prev.hashtags,
+    template_preset: typeof body.template_preset === 'string' ? body.template_preset : prev.template_preset,
+    updated_at: nowIso(),
+  };
+  db.clips.set(id, next);
+  await persistDb();
+  return next;
+});
+
+const createJob = async (type, params) => {
+  const job = {
+    id: rid('job'),
+    type,
+    status: 'queued',
+    params: params || {},
+    logs: [{ ts: nowIso(), level: 'info', message: 'Job created' }],
+    created_at: nowIso(),
+    updated_at: nowIso(),
+  };
+  db.jobs.set(job.id, job);
+  await persistDb();
+  return job;
+};
+
+const isJobDue = (job) => {
+  if (!job || job.status !== 'queued') return false;
+
+  if (job.type === 'publish') {
+    const scheduled = job?.params?.scheduled_for;
+    if (typeof scheduled === 'string' && scheduled) {
+      const t = Date.parse(scheduled);
+      if (Number.isFinite(t) && t > Date.now()) return false;
+    }
+  }
+
+  return true;
+};
+
+const computeClipMetric = (clip, platform, publishedAtIso) => {
+  const s = typeof clip?.score === 'number' ? clamp01(clip.score) : 0.5;
+  const jitter = (hash01(`${clip.id}:${platform}:jitter`) - 0.5) * 0.3; // -0.15..0.15
+  const quality = clamp01(s + jitter);
+
+  const base = Math.floor(200 + quality * 1800);
+  const views_1h = Math.floor(base * (0.3 + quality * 0.4));
+  const views_24h = Math.floor(base * (1.2 + quality * 1.3));
+  const views_7d = Math.floor(base * (3.2 + quality * 2.6));
+
+  return {
+    clip_id: clip.id,
+    platform,
+    views_1h,
+    views_24h,
+    views_7d,
+    retention: clamp01(0.2 + quality * 0.7),
+    ctr: clamp01(0.01 + quality * 0.09),
+    published_at: publishedAtIso,
+  };
+};
+
+const upsertClipMetric = (clip, platform, publishedAtIso) => {
+  const key = `${clip.id}_${platform}`;
+  db.clip_metrics.set(key, computeClipMetric(clip, platform, publishedAtIso));
+};
+
+const runJob = async (job) => {
+  const params = job?.params && typeof job.params === 'object' ? job.params : {};
+
+  if (job.type === 'process') {
+    const ingestId = typeof params.ingest_id === 'string' ? params.ingest_id : '';
+    if (!ingestId) throw new Error('ingest_id is required');
+
+    const ingest = db.ingests.get(ingestId);
+    if (!ingest) throw new Error('ingest not found');
+
+    ingest.status = 'running';
+    ingest.started_at = ingest.started_at || nowIso();
+    addIngestLog(ingest, 'info', 'Process started');
+    await persistDb();
+
+    await sleep(JOB_SIM_MS);
+
+    const source = db.sources.get(ingest.source_id);
+    const language = typeof source?.language === 'string' && source.language ? source.language : 'pt-BR';
+
+    const durationSec = Number.isFinite(ingest.duration_sec) ? ingest.duration_sec : 1800;
+    const count = Math.max(3, Math.min(15, 6 + Math.floor(hash01(`${ingest.id}:count`) * 10)));
+
+    for (let i = 0; i < count; i++) {
+      const maxStart = Math.max(0, durationSec - 70);
+      const start_sec = Math.floor(hash01(`${ingest.id}:clip:${i}:start`) * maxStart);
+      const dur = 22 + Math.floor(hash01(`${ingest.id}:clip:${i}:dur`) * 40);
+      const end_sec = Math.min(durationSec, start_sec + dur);
+
+      const factors = [
+        { key: 'chat_spike', weight: 0.35, value: hash01(`${ingest.id}:clip:${i}:f1`) },
+        { key: 'vocal_energy', weight: 0.25, value: hash01(`${ingest.id}:clip:${i}:f2`) },
+        { key: 'keywords', weight: 0.2, value: hash01(`${ingest.id}:clip:${i}:f3`) },
+        { key: 'duration_fit', weight: 0.2, value: hash01(`${ingest.id}:clip:${i}:f4`) },
+      ].map((f) => ({ ...f, contribution: Number((f.weight * f.value).toFixed(4)) }));
+
+      const score = clamp01(factors.reduce((sum, f) => sum + f.contribution, 0));
+      const now = nowIso();
+
+      const clip = {
+        id: rid('clip'),
+        source_id: ingest.source_id,
+        ingest_id: ingest.id,
+        status: 'candidate',
+        score,
+        score_breakdown: { factors },
+        start_sec,
+        end_sec,
+        duration_sec: Math.max(0, Math.floor(end_sec - start_sec)),
+        language,
+        title_suggested: `Clip ${i + 1}${source?.name ? `: ${source.name}` : ''}`,
+        title: '',
+        description: '',
+        hashtags: [],
+        video_url: '',
+        thumb_url: '',
+        transcript: '',
+        captions_srt: '',
+        template_preset: 'facecam+game',
+        created_at: now,
+        updated_at: now,
+      };
+
+      db.clips.set(clip.id, clip);
+    }
+
+    ingest.status = 'done';
+    ingest.ended_at = nowIso();
+    ingest.duration_sec = durationSec;
+    addIngestLog(ingest, 'info', `Process done: generated ${count} clips`);
+    await persistDb();
+    return;
+  }
+
+  if (job.type === 'publish') {
+    const platform = typeof params.platform === 'string' ? params.platform : '';
+    const accountId = typeof params.account_id === 'string' ? params.account_id : '';
+    const clipIds = Array.isArray(params.clip_ids) ? params.clip_ids.filter((x) => typeof x === 'string') : [];
+    const postIds = Array.isArray(params.post_ids) ? params.post_ids.filter((x) => typeof x === 'string') : [];
+
+    if (!platform || !accountId || clipIds.length === 0) throw new Error('publish params invalid');
+    if (!db.accounts.has(accountId)) throw new Error('account not found');
+
+    const posts = postIds.length
+      ? postIds.map((id) => db.posts.get(id)).filter(Boolean)
+      : Array.from(db.posts.values()).filter((p) => p.platform === platform && p.account_id === accountId && clipIds.includes(p.clip_id));
+
+    for (const p of posts) p.status = 'publishing';
+    await persistDb();
+
+    await sleep(JOB_SIM_MS);
+
+    const publishedAt = nowIso();
+
+    for (const clipId of clipIds) {
+      const clip = db.clips.get(clipId);
+      if (!clip) continue;
+      clip.status = 'published';
+      clip.updated_at = publishedAt;
+      upsertClipMetric(clip, platform, publishedAt);
+    }
+
+    for (const p of posts) {
+      p.status = 'published';
+      p.published_at = publishedAt;
+    }
+
+    await persistDb();
+    return;
+  }
+
+  if (job.type === 'recaptions') {
+    const clipId = typeof params.clip_id === 'string' ? params.clip_id : '';
+    if (!clipId) throw new Error('clip_id is required');
+    const clip = db.clips.get(clipId);
+    if (!clip) throw new Error('clip not found');
+
+    await sleep(JOB_SIM_MS);
+
+    clip.transcript = clip.transcript || 'Transcript generated by backend stub.';
+    clip.captions_srt =
+      clip.captions_srt ||
+      `1\n00:00:00,000 --> 00:00:02,000\nCaption 1\n\n2\n00:00:02,000 --> 00:00:04,000\nCaption 2\n`;
+    clip.updated_at = nowIso();
+    await persistDb();
+    return;
+  }
+
+  if (job.type === 'rerender' || job.type === 'render') {
+    const clipId = typeof params.clip_id === 'string' ? params.clip_id : '';
+    if (!clipId) throw new Error('clip_id is required');
+    const clip = db.clips.get(clipId);
+    if (!clip) throw new Error('clip not found');
+
+    await sleep(JOB_SIM_MS);
+
+    if (clip.status !== 'published') clip.status = 'rendered';
+    clip.updated_at = nowIso();
+    await persistDb();
+    return;
+  }
+
+  if (job.type === 'score') {
+    const clipId = typeof params.clip_id === 'string' ? params.clip_id : '';
+    const ingestId = typeof params.ingest_id === 'string' ? params.ingest_id : '';
+
+    const targets = clipId
+      ? [db.clips.get(clipId)].filter(Boolean)
+      : ingestId
+        ? Array.from(db.clips.values()).filter((c) => c.ingest_id === ingestId)
+        : Array.from(db.clips.values());
+
+    await sleep(JOB_SIM_MS);
+
+    for (const clip of targets) {
+      const factors = [
+        { key: 'chat_spike', weight: 0.35, value: hash01(`${clip.id}:rescore:f1`) },
+        { key: 'vocal_energy', weight: 0.25, value: hash01(`${clip.id}:rescore:f2`) },
+        { key: 'keywords', weight: 0.2, value: hash01(`${clip.id}:rescore:f3`) },
+        { key: 'duration_fit', weight: 0.2, value: hash01(`${clip.id}:rescore:f4`) },
+      ].map((f) => ({ ...f, contribution: Number((f.weight * f.value).toFixed(4)) }));
+
+      clip.score_breakdown = { factors };
+      clip.score = clamp01(factors.reduce((sum, f) => sum + f.contribution, 0));
+      clip.updated_at = nowIso();
+    }
+
+    await persistDb();
+    return;
+  }
+};
+
+let workerBusy = false;
+const tickWorker = async () => {
+  if (workerBusy) return;
+
+  const candidates = Array.from(db.jobs.values()).filter(isJobDue);
+  if (candidates.length === 0) return;
+
+  candidates.sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
+  const job = candidates[0];
+
+  workerBusy = true;
+  try {
+    job.status = 'running';
+    job.updated_at = nowIso();
+    addJobLog(job, 'info', 'Job running');
+    await persistDb();
+
+    await runJob(job);
+
+    if (job.status === 'running') {
+      job.status = 'done';
+      job.updated_at = nowIso();
+      addJobLog(job, 'info', 'Job done');
+      await persistDb();
+    }
+  } catch (err) {
+    job.status = 'failed';
+    job.updated_at = nowIso();
+    addJobLog(job, 'error', 'Job failed', { message: err?.message || String(err) });
+    await persistDb();
+  } finally {
+    workerBusy = false;
+  }
+};
+
+setInterval(() => {
+  tickWorker().catch((err) => app.log.error({ err }, 'worker tick failed'));
+}, JOB_TICK_MS);
+
+app.post('/clips/:clipId/actions/rerender', async (request, reply) => {
+  const id = request.params.clipId;
+  if (!db.clips.has(id)) return reply.code(404).send(apiError('NOT_FOUND', 'Clip nao encontrado'));
+  const job = await createJob('rerender', { clip_id: id });
+  reply.code(202);
+  return job;
+});
+
+app.post('/clips/:clipId/actions/recaptions', async (request, reply) => {
+  const id = request.params.clipId;
+  if (!db.clips.has(id)) return reply.code(404).send(apiError('NOT_FOUND', 'Clip nao encontrado'));
+  const job = await createJob('recaptions', { clip_id: id });
+  reply.code(202);
+  return job;
+});
+
+// Jobs
+app.get('/jobs', async (request) => {
+  const page = parseIntSafe(request.query.page, 1);
+  const page_size = Math.min(200, parseIntSafe(request.query.page_size, 25));
+  const sort = request.query.sort ? request.query.sort.toString() : undefined;
+  const status = request.query.status ? request.query.status.toString() : undefined;
+  const type = request.query.type ? request.query.type.toString() : undefined;
+
+  let items = Array.from(db.jobs.values());
+  if (status) items = items.filter((j) => j.status === status);
+  if (type) items = items.filter((j) => j.type === type);
+  items = applySort(items, sort);
+  return paginate(items, page, page_size);
+});
+
+app.post('/jobs', async (request, reply) => {
+  const body = request.body || {};
+  if (typeof body.type !== 'string') return reply.code(400).send(apiError('BAD_REQUEST', 'type e obrigatorio'));
+  const job = await createJob(body.type, body.params);
+  reply.code(201);
+  return job;
+});
+
+app.get('/jobs/:jobId', async (request, reply) => {
+  const item = db.jobs.get(request.params.jobId);
+  if (!item) return reply.code(404).send(apiError('NOT_FOUND', 'Job nao encontrado'));
+  return item;
+});
+
+// Publishing
+app.get('/publishing/accounts', async () => Array.from(db.accounts.values()));
+
+app.post('/publishing/accounts', async (request, reply) => {
+  const body = request.body || {};
+  if (typeof body.platform !== 'string' || typeof body.display_name !== 'string') {
+    return reply.code(400).send(apiError('BAD_REQUEST', 'platform e display_name sao obrigatorios'));
+  }
+  const acc = {
+    id: rid('acc'),
+    platform: body.platform,
+    display_name: body.display_name,
+    status: typeof body.status === 'string' ? body.status : 'connected',
+    created_at: nowIso(),
+  };
+  db.accounts.set(acc.id, acc);
+  await persistDb();
+  reply.code(201);
+  return acc;
+});
+
+const createPostsForPublish = ({ platform, account_id, clip_ids }) => {
+  const posts = [];
+  for (const clip_id of clip_ids) {
+    const p = {
+      id: rid('post'),
+      platform,
+      account_id,
+      clip_id,
+      status: 'queued',
+      created_at: nowIso(),
+    };
+    db.posts.set(p.id, p);
+    posts.push(p);
+  }
+  return posts;
+};
+
+app.post('/publishing/publish', async (request, reply) => {
+  const body = request.body || {};
+  if (typeof body.platform !== 'string' || typeof body.account_id !== 'string' || !Array.isArray(body.clip_ids)) {
+    return reply.code(400).send(apiError('BAD_REQUEST', 'platform, account_id e clip_ids sao obrigatorios'));
+  }
+  if (!db.accounts.has(body.account_id)) return reply.code(400).send(apiError('BAD_REQUEST', 'account_id invalido'));
+  const posts = createPostsForPublish(body);
+  const job = await createJob('publish', { ...body, post_ids: posts.map((p) => p.id) });
+  reply.code(202);
+  return job;
+});
+
+app.post('/publishing/schedule', async (request, reply) => {
+  const body = request.body || {};
+  if (typeof body.platform !== 'string' || typeof body.account_id !== 'string' || !Array.isArray(body.clip_ids) || typeof body.scheduled_for !== 'string') {
+    return reply.code(400).send(apiError('BAD_REQUEST', 'platform, account_id, clip_ids e scheduled_for sao obrigatorios'));
+  }
+  if (!db.accounts.has(body.account_id)) return reply.code(400).send(apiError('BAD_REQUEST', 'account_id invalido'));
+  const posts = createPostsForPublish(body);
+  const job = await createJob('publish', { ...body, post_ids: posts.map((p) => p.id) });
+  reply.code(202);
+  return job;
+});
+
+app.get('/posts', async (request) => {
+  const page = parseIntSafe(request.query.page, 1);
+  const page_size = Math.min(200, parseIntSafe(request.query.page_size, 25));
+  const sort = request.query.sort ? request.query.sort.toString() : undefined;
+  const platform = request.query.platform ? request.query.platform.toString() : undefined;
+  const status = request.query.status ? request.query.status.toString() : undefined;
+
+  let items = Array.from(db.posts.values());
+  if (platform) items = items.filter((p) => p.platform === platform);
+  if (status) items = items.filter((p) => p.status === status);
+  items = applySort(items, sort);
+  return paginate(items, page, page_size);
+});
+
+// Analytics
+app.get('/analytics/overview', async (request) => {
+  const range = request.query.range ? request.query.range.toString() : '7d';
+  const days = range === '30d' ? 30 : range === '90d' ? 90 : 7;
+
+  const cutoff = Date.now() - days * 24 * 60 * 60 * 1000;
+  const metrics = Array.from(db.clip_metrics.values()).filter((m) => (m.published_at ? new Date(m.published_at).getTime() >= cutoff : false));
+
+  const totals = metrics.reduce(
+    (acc, m) => {
+      const v = Number.isFinite(m.views_24h) ? m.views_24h : 0;
+      acc.views += v;
+      acc.shares += Math.floor(v * 0.01);
+      acc.likes += Math.floor(v * 0.05);
+      acc.comments += Math.floor(v * 0.005);
+      return acc;
+    },
+    { views: 0, shares: 0, likes: 0, comments: 0 }
+  );
+
+  const timeseries = [];
+  for (let i = 0; i < days; i++) {
+    const d = new Date(Date.now() - (days - 1 - i) * 24 * 60 * 60 * 1000);
+    const date = d.toISOString().slice(0, 10);
+    const dayMetrics = metrics.filter((m) => (m.published_at ? m.published_at.slice(0, 10) === date : false));
+    const views = dayMetrics.reduce((sum, m) => sum + (Number.isFinite(m.views_24h) ? m.views_24h : 0), 0);
+    const retention = dayMetrics.length
+      ? dayMetrics.reduce((sum, m) => sum + (Number.isFinite(m.retention) ? m.retention : 0), 0) / dayMetrics.length
+      : undefined;
+    timeseries.push({ date, views, retention });
+  }
+
+  return { range, totals, timeseries };
+});
+
+app.get('/analytics/clips', async (request) => {
+  const page = parseIntSafe(request.query.page, 1);
+  const page_size = Math.min(200, parseIntSafe(request.query.page_size, 25));
+  const sort = request.query.sort ? request.query.sort.toString() : undefined;
+  const platform = request.query.platform ? request.query.platform.toString() : undefined;
+
+  let items = Array.from(db.clip_metrics.values());
+  if (platform) items = items.filter((m) => m.platform === platform);
+  items = applySort(items, sort);
+  return paginate(items, page, page_size);
+});
+
+await app.listen({ port: PORT, host: HOST });
+app.log.info(`AutoClip Studio API running on http://${HOST}:${PORT}`);

@@ -1,0 +1,35 @@
+{
+  "name": "autoclip-studio",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "install:all": "node scripts/installAll.mjs",
+    "dev": "npm run dev:all",
+    "dev:web": "vite",
+    "dev:api": "npm --prefix backend run dev",
+    "dev:all": "concurrently -n API,WEB -c \"yellow,cyan\" \"npm run dev:api\" \"npm run dev:web\"",
+    "smoke:api": "node scripts/smokeApi.mjs",
+    "build": "vite build",
+    "preview": "vite preview",
+    "generate:openapi": "openapi-typescript ./openapi.yml -o ./openapi-types.ts"
+  },
+  "dependencies": {
+    "@tanstack/react-query": "^5.90.20",
+    "axios": "^1.13.5",
+    "date-fns": "^4.1.0",
+    "lucide-react": "^0.563.0",
+    "react": "^19.2.4",
+    "react-dom": "^19.2.4",
+    "react-router-dom": "^7.13.0",
+    "recharts": "^3.7.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.14.0",
+    "@vitejs/plugin-react": "^5.0.0",
+    "concurrently": "^9.2.1",
+    "openapi-typescript": "^7.10.1",
+    "typescript": "~5.8.2",
+    "vite": "^6.2.0"
+  }
+}

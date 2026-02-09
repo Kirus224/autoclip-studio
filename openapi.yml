@@ -1,0 +1,902 @@
+openapi: 3.1.0
+info:
+  title: AutoClip Studio API
+  version: 0.1.0
+  description: API para pipeline de auto-clipping (sources, ingests, clips, jobs, publishing, analytics).
+servers:
+  - url: http://localhost:8080
+
+tags:
+  - name: Sources
+  - name: Ingests
+  - name: Clips
+  - name: Jobs
+  - name: Publishing
+  - name: Analytics
+
+paths:
+  /health:
+    get:
+      summary: Health check
+      operationId: healthCheck
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+                required: [ok]
+
+  /sources:
+    get:
+      tags: [Sources]
+      summary: List sources
+      operationId: listSources
+      parameters:
+        - $ref: "#/components/parameters/page"
+        - $ref: "#/components/parameters/page_size"
+        - $ref: "#/components/parameters/sort"
+        - name: active
+          in: query
+          schema: { type: boolean }
+        - name: platform
+          in: query
+          schema: { $ref: "#/components/schemas/Platform" }
+        - name: q
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: Sources list
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PaginatedSources"
+    post:
+      tags: [Sources]
+      summary: Create source
+      operationId: createSource
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SourceCreate"
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Source"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+
+  /sources/{sourceId}:
+    get:
+      tags: [Sources]
+      summary: Get source
+      operationId: getSource
+      parameters:
+        - $ref: "#/components/parameters/sourceId"
+      responses:
+        "200":
+          description: Source
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Source"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+    put:
+      tags: [Sources]
+      summary: Update source
+      operationId: updateSource
+      parameters:
+        - $ref: "#/components/parameters/sourceId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SourceUpdate"
+      responses:
+        "200":
+          description: Updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Source"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+    delete:
+      tags: [Sources]
+      summary: Delete source
+      operationId: deleteSource
+      parameters:
+        - $ref: "#/components/parameters/sourceId"
+      responses:
+        "204":
+          description: Deleted
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+
+  /ingests:
+    get:
+      tags: [Ingests]
+      summary: List ingests
+      operationId: listIngests
+      parameters:
+        - $ref: "#/components/parameters/page"
+        - $ref: "#/components/parameters/page_size"
+        - $ref: "#/components/parameters/sort"
+        - name: source_id
+          in: query
+          schema: { type: string }
+        - name: status
+          in: query
+          schema: { $ref: "#/components/schemas/IngestStatus" }
+      responses:
+        "200":
+          description: Ingests list
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PaginatedIngests"
+    post:
+      tags: [Ingests]
+      summary: Create ingest (register raw)
+      operationId: createIngest
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/IngestCreate"
+      responses:
+        "201":
+          description: Created ingest
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Ingest"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+
+  /ingests/{ingestId}:
+    get:
+      tags: [Ingests]
+      summary: Get ingest
+      operationId: getIngest
+      parameters:
+        - $ref: "#/components/parameters/ingestId"
+      responses:
+        "200":
+          description: Ingest
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Ingest"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+
+  /clips:
+    get:
+      tags: [Clips]
+      summary: List clips
+      operationId: listClips
+      parameters:
+        - $ref: "#/components/parameters/page"
+        - $ref: "#/components/parameters/page_size"
+        - $ref: "#/components/parameters/sort"
+        - name: source_id
+          in: query
+          schema: { type: string }
+        - name: ingest_id
+          in: query
+          schema: { type: string }
+        - name: status
+          in: query
+          schema: { $ref: "#/components/schemas/ClipStatus" }
+        - name: min_score
+          in: query
+          schema: { type: number, minimum: 0, maximum: 1 }
+        - name: max_score
+          in: query
+          schema: { type: number, minimum: 0, maximum: 1 }
+        - name: min_duration_sec
+          in: query
+          schema: { type: integer, minimum: 0 }
+        - name: max_duration_sec
+          in: query
+          schema: { type: integer, minimum: 0 }
+        - name: q
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: Clips list
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PaginatedClips"
+
+  /clips/{clipId}:
+    get:
+      tags: [Clips]
+      summary: Get clip
+      operationId: getClip
+      parameters:
+        - $ref: "#/components/parameters/clipId"
+      responses:
+        "200":
+          description: Clip
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Clip"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+    patch:
+      tags: [Clips]
+      summary: Update clip (approve/reject/edit metadata)
+      operationId: patchClip
+      parameters:
+        - $ref: "#/components/parameters/clipId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ClipPatch"
+      responses:
+        "200":
+          description: Updated clip
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Clip"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+
+  /clips/{clipId}/actions/rerender:
+    post:
+      tags: [Clips]
+      summary: Trigger re-render job for this clip
+      operationId: rerenderClip
+      parameters:
+        - $ref: "#/components/parameters/clipId"
+      responses:
+        "202":
+          description: Job created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Job"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+
+  /clips/{clipId}/actions/recaptions:
+    post:
+      tags: [Clips]
+      summary: Regenerate captions for this clip
+      operationId: recaptionsClip
+      parameters:
+        - $ref: "#/components/parameters/clipId"
+      responses:
+        "202":
+          description: Job created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Job"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+
+  /jobs:
+    get:
+      tags: [Jobs]
+      summary: List jobs
+      operationId: listJobs
+      parameters:
+        - $ref: "#/components/parameters/page"
+        - $ref: "#/components/parameters/page_size"
+        - $ref: "#/components/parameters/sort"
+        - name: status
+          in: query
+          schema: { $ref: "#/components/schemas/JobStatus" }
+        - name: type
+          in: query
+          schema: { $ref: "#/components/schemas/JobType" }
+      responses:
+        "200":
+          description: Jobs list
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PaginatedJobs"
+    post:
+      tags: [Jobs]
+      summary: Create job (ingest/process/score/render/publish)
+      operationId: createJob
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/JobCreate"
+      responses:
+        "201":
+          description: Job created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Job"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+
+  /jobs/{jobId}:
+    get:
+      tags: [Jobs]
+      summary: Get job
+      operationId: getJob
+      parameters:
+        - $ref: "#/components/parameters/jobId"
+      responses:
+        "200":
+          description: Job
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Job"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+
+  /publishing/accounts:
+    get:
+      tags: [Publishing]
+      summary: List publishing accounts (metadata only)
+      operationId: listPublishingAccounts
+      responses:
+        "200":
+          description: Accounts
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/PublishingAccount"
+    post:
+      tags: [Publishing]
+      summary: Register publishing account metadata
+      operationId: createPublishingAccount
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PublishingAccountCreate"
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PublishingAccount"
+
+  /publishing/publish:
+    post:
+      tags: [Publishing]
+      summary: Publish now (creates publish job)
+      operationId: publishNow
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PublishRequest"
+      responses:
+        "202":
+          description: Publish job created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Job"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+
+  /publishing/schedule:
+    post:
+      tags: [Publishing]
+      summary: Schedule publish (creates publish job with schedule)
+      operationId: schedulePublish
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SchedulePublishRequest"
+      responses:
+        "202":
+          description: Scheduled publish job created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Job"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+
+  /posts:
+    get:
+      tags: [Publishing]
+      summary: List published/queued posts
+      operationId: listPosts
+      parameters:
+        - $ref: "#/components/parameters/page"
+        - $ref: "#/components/parameters/page_size"
+        - $ref: "#/components/parameters/sort"
+        - name: platform
+          in: query
+          schema: { $ref: "#/components/schemas/PublishPlatform" }
+        - name: status
+          in: query
+          schema: { $ref: "#/components/schemas/PostStatus" }
+      responses:
+        "200":
+          description: Posts list
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PaginatedPosts"
+
+  /analytics/overview:
+    get:
+      tags: [Analytics]
+      summary: Overview metrics
+      operationId: analyticsOverview
+      parameters:
+        - name: range
+          in: query
+          schema:
+            type: string
+            enum: [7d, 30d, 90d]
+            default: 7d
+      responses:
+        "200":
+          description: Overview
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AnalyticsOverview"
+
+  /analytics/clips:
+    get:
+      tags: [Analytics]
+      summary: Clips metrics table
+      operationId: analyticsClips
+      parameters:
+        - $ref: "#/components/parameters/page"
+        - $ref: "#/components/parameters/page_size"
+        - $ref: "#/components/parameters/sort"
+        - name: platform
+          in: query
+          schema: { $ref: "#/components/schemas/PublishPlatform" }
+      responses:
+        "200":
+          description: Clips metrics
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PaginatedClipMetrics"
+
+components:
+  parameters:
+    page:
+      name: page
+      in: query
+      schema: { type: integer, minimum: 1, default: 1 }
+    page_size:
+      name: page_size
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 200, default: 25 }
+    sort:
+      name: sort
+      in: query
+      schema:
+        type: string
+        description: "Ex: created_at:desc ou score:desc"
+    sourceId:
+      name: sourceId
+      in: path
+      required: true
+      schema: { type: string }
+    ingestId:
+      name: ingestId
+      in: path
+      required: true
+      schema: { type: string }
+    clipId:
+      name: clipId
+      in: path
+      required: true
+      schema: { type: string }
+    jobId:
+      name: jobId
+      in: path
+      required: true
+      schema: { type: string }
+
+  responses:
+    BadRequestError:
+      description: Bad Request
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ApiError"
+    NotFoundError:
+      description: Not Found
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ApiError"
+
+  schemas:
+    ApiError:
+      type: object
+      properties:
+        code: { type: string }
+        message: { type: string }
+        details: { type: object, additionalProperties: true }
+      required: [code, message]
+
+    Platform:
+      type: string
+      enum: [twitch, youtube, kick, other]
+
+    Source:
+      type: object
+      properties:
+        id: { type: string }
+        name: { type: string }
+        platform: { $ref: "#/components/schemas/Platform" }
+        source_id: { type: string, description: "ID/username/canal na plataforma" }
+        language: { type: string, example: "pt-BR" }
+        active: { type: boolean }
+        tags:
+          type: array
+          items: { type: string }
+        notes: { type: string }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+      required: [id, name, platform, source_id, active, created_at, updated_at]
+
+    SourceCreate:
+      type: object
+      properties:
+        name: { type: string }
+        platform: { $ref: "#/components/schemas/Platform" }
+        source_id: { type: string }
+        language: { type: string, default: "pt-BR" }
+        active: { type: boolean, default: true }
+        tags:
+          type: array
+          items: { type: string }
+        notes: { type: string }
+      required: [name, platform, source_id]
+
+    SourceUpdate:
+      allOf:
+        - $ref: "#/components/schemas/SourceCreate"
+
+    IngestStatus:
+      type: string
+      enum: [queued, running, failed, done]
+
+    Ingest:
+      type: object
+      properties:
+        id: { type: string }
+        source_id: { type: string }
+        status: { $ref: "#/components/schemas/IngestStatus" }
+        started_at: { type: string, format: date-time }
+        ended_at: { type: string, format: date-time }
+        duration_sec: { type: integer }
+        raw_video_url: { type: string, format: uri }
+        logs:
+          type: array
+          items: { $ref: "#/components/schemas/LogEntry" }
+        created_at: { type: string, format: date-time }
+      required: [id, source_id, status, created_at]
+
+    IngestCreate:
+      type: object
+      properties:
+        source_id: { type: string }
+        raw_video_url: { type: string, format: uri }
+        started_at: { type: string, format: date-time }
+        ended_at: { type: string, format: date-time }
+      required: [source_id, raw_video_url]
+
+    ClipStatus:
+      type: string
+      enum: [candidate, approved, rejected, rendered, published, failed]
+
+    Clip:
+      type: object
+      properties:
+        id: { type: string }
+        source_id: { type: string }
+        ingest_id: { type: string }
+        status: { $ref: "#/components/schemas/ClipStatus" }
+        score: { type: number, minimum: 0, maximum: 1 }
+        score_breakdown: { $ref: "#/components/schemas/ScoreBreakdown" }
+        start_sec: { type: number, minimum: 0 }
+        end_sec: { type: number, minimum: 0 }
+        duration_sec: { type: integer, minimum: 0 }
+        language: { type: string, example: "pt-BR" }
+        title_suggested: { type: string }
+        title: { type: string }
+        description: { type: string }
+        hashtags:
+          type: array
+          items: { type: string }
+        video_url: { type: string, format: uri }
+        thumb_url: { type: string, format: uri }
+        transcript: { type: string }
+        captions_srt: { type: string, description: "SRT em texto (opcional)" }
+        template_preset: { type: string, description: "preset de layout" }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+      required: [id, source_id, status, score, start_sec, end_sec, duration_sec, created_at, updated_at]
+
+    ClipPatch:
+      type: object
+      properties:
+        status: { $ref: "#/components/schemas/ClipStatus" }
+        title: { type: string }
+        description: { type: string }
+        hashtags:
+          type: array
+          items: { type: string }
+        template_preset: { type: string }
+
+    ScoreBreakdown:
+      type: object
+      properties:
+        factors:
+          type: array
+          items:
+            $ref: "#/components/schemas/ScoreFactor"
+      required: [factors]
+
+    ScoreFactor:
+      type: object
+      properties:
+        key:
+          type: string
+          description: "Ex: chat_spike, vocal_energy, keywords, duration_fit"
+        weight: { type: number }
+        value: { type: number }
+        contribution: { type: number }
+      required: [key, weight, value, contribution]
+
+    LogEntry:
+      type: object
+      properties:
+        ts: { type: string, format: date-time }
+        level:
+          type: string
+          enum: [info, warn, error]
+        message: { type: string }
+        meta: { type: object, additionalProperties: true }
+      required: [ts, level, message]
+
+    JobType:
+      type: string
+      enum: [ingest, process, score, render, publish, recaptions, rerender]
+
+    JobStatus:
+      type: string
+      enum: [queued, running, failed, done]
+
+    Job:
+      type: object
+      properties:
+        id: { type: string }
+        type: { $ref: "#/components/schemas/JobType" }
+        status: { $ref: "#/components/schemas/JobStatus" }
+        params: { type: object, additionalProperties: true }
+        logs:
+          type: array
+          items: { $ref: "#/components/schemas/LogEntry" }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+      required: [id, type, status, created_at, updated_at]
+
+    JobCreate:
+      type: object
+      properties:
+        type: { $ref: "#/components/schemas/JobType" }
+        params: { type: object, additionalProperties: true }
+      required: [type]
+
+    PublishPlatform:
+      type: string
+      enum: [youtube, instagram]
+
+    PublishingAccount:
+      type: object
+      properties:
+        id: { type: string }
+        platform: { $ref: "#/components/schemas/PublishPlatform" }
+        display_name: { type: string }
+        status:
+          type: string
+          enum: [connected, disconnected, error]
+        created_at: { type: string, format: date-time }
+      required: [id, platform, display_name, status, created_at]
+
+    PublishingAccountCreate:
+      type: object
+      properties:
+        platform: { $ref: "#/components/schemas/PublishPlatform" }
+        display_name: { type: string }
+        status:
+          type: string
+          enum: [connected, disconnected, error]
+      required: [platform, display_name]
+
+    PublishRequest:
+      type: object
+      properties:
+        platform: { $ref: "#/components/schemas/PublishPlatform" }
+        account_id: { type: string }
+        clip_ids:
+          type: array
+          items: { type: string }
+        defaults:
+          type: object
+          description: "Valores default caso o clipe não tenha title/hashtags"
+          additionalProperties: true
+      required: [platform, account_id, clip_ids]
+
+    SchedulePublishRequest:
+      allOf:
+        - $ref: "#/components/schemas/PublishRequest"
+        - type: object
+          properties:
+            scheduled_for: { type: string, format: date-time }
+          required: [scheduled_for]
+
+    PostStatus:
+      type: string
+      enum: [queued, publishing, published, failed]
+
+    Post:
+      type: object
+      properties:
+        id: { type: string }
+        platform: { $ref: "#/components/schemas/PublishPlatform" }
+        account_id: { type: string }
+        clip_id: { type: string }
+        status: { $ref: "#/components/schemas/PostStatus" }
+        external_url: { type: string, format: uri }
+        error: { type: string }
+        published_at: { type: string, format: date-time }
+        created_at: { type: string, format: date-time }
+      required: [id, platform, account_id, clip_id, status, created_at]
+
+    AnalyticsOverview:
+      type: object
+      properties:
+        range: { type: string }
+        totals:
+          type: object
+          properties:
+            views: { type: integer }
+            shares: { type: integer }
+            likes: { type: integer }
+            comments: { type: integer }
+          required: [views, shares, likes, comments]
+        timeseries:
+          type: array
+          items:
+            type: object
+            properties:
+              date: { type: string, format: date }
+              views: { type: integer }
+              retention: { type: number }
+            required: [date, views]
+      required: [range, totals, timeseries]
+
+    ClipMetric:
+      type: object
+      properties:
+        clip_id: { type: string }
+        platform: { $ref: "#/components/schemas/PublishPlatform" }
+        views_1h: { type: integer }
+        views_24h: { type: integer }
+        views_7d: { type: integer }
+        retention: { type: number }
+        ctr: { type: number }
+        published_at: { type: string, format: date-time }
+      required: [clip_id, platform]
+
+    Pagination:
+      type: object
+      properties:
+        page: { type: integer }
+        page_size: { type: integer }
+        total: { type: integer }
+      required: [page, page_size, total]
+
+    PaginatedSources:
+      type: object
+      properties:
+        data:
+          type: array
+          items: { $ref: "#/components/schemas/Source" }
+        pagination: { $ref: "#/components/schemas/Pagination" }
+      required: [data, pagination]
+
+    PaginatedIngests:
+      type: object
+      properties:
+        data:
+          type: array
+          items: { $ref: "#/components/schemas/Ingest" }
+        pagination: { $ref: "#/components/schemas/Pagination" }
+      required: [data, pagination]
+
+    PaginatedClips:
+      type: object
+      properties:
+        data:
+          type: array
+          items: { $ref: "#/components/schemas/Clip" }
+        pagination: { $ref: "#/components/schemas/Pagination" }
+      required: [data, pagination]
+
+    PaginatedJobs:
+      type: object
+      properties:
+        data:
+          type: array
+          items: { $ref: "#/components/schemas/Job" }
+        pagination: { $ref: "#/components/schemas/Pagination" }
+      required: [data, pagination]
+
+    PaginatedPosts:
+      type: object
+      properties:
+        data:
+          type: array
+          items: { $ref: "#/components/schemas/Post" }
+        pagination: { $ref: "#/components/schemas/Pagination" }
+      required: [data, pagination]
+
+    PaginatedClipMetrics:
+      type: object
+      properties:
+        data:
+          type: array
+          items: { $ref: "#/components/schemas/ClipMetric" }
+        pagination: { $ref: "#/components/schemas/Pagination" }
+      required: [data, pagination]
